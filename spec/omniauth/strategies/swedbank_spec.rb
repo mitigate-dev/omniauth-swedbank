@@ -13,6 +13,30 @@ describe OmniAuth::Strategies::Swedbank do
   let(:last_response_nonce) { last_response.body.match(/name="VK_NONCE" value="([^"]*)"/)[1] }
   let(:last_response_mac) { last_response.body.match(/name="VK_MAC" value="([^"]*)"/)[1] }
 
+  let(:auth_hash){ last_request.env['omniauth.auth'] }
+
+  def failure_location(message)
+    "/auth/failure?message=#{message}&strategy=swedbank"
+  end
+
+  # Starts a login and returns the VK_NONCE sent to the bank
+  def start_login
+    post('/auth/swedbank', {}, 'rack.session' => {csrf: token}, 'HTTP_X_CSRF_TOKEN' => token)
+    last_response.body.match(/name="VK_NONCE" value="([^"]*)"/)[1]
+  end
+
+  # Session of a login that was started with the given nonce
+  def login_session(nonce)
+    { 'rack.session' => { 'omniauth.swedbank.nonce' => nonce } }
+  end
+
+  # Signs a response in the name of the bank. Works with strategies that are
+  # configured with PUBLIC_KEY_V009, which is the certificate of PRIVATE_KEY.
+  def response_mac(digest, values)
+    sig_str = values.map{|v| '%03d' % v.to_s.length + v.to_s.dup.force_encoding('ascii')}.join
+    Base64.encode64(OpenSSL::PKey::RSA.new(PRIVATE_KEY).sign(digest, sig_str))
+  end
+
   context 'v008 (default)' do
     let(:app){ Rack::Builder.new do |b|
       b.use Rack::Session::Cookie, {secret: '5242e6bd9daf0e9645c2d4e22b11ba8cee0bed44439906d5f1bd5dad409d8637'}
@@ -56,6 +80,10 @@ describe OmniAuth::Strategies::Swedbank do
 
       it 'has a 20 byte long nonce field value' do
         expect(last_response_nonce.bytesize).to eq(20)
+      end
+
+      it 'stores the nonce in the session' do
+        expect(last_request.env['rack.session']['omniauth.swedbank.nonce']).to eq(last_response_nonce)
       end
 
       it 'has a correct VK_MAC signature' do
@@ -144,20 +172,32 @@ describe OmniAuth::Strategies::Swedbank do
     end
 
     context 'callback phase' do
-      let(:auth_hash){ last_request.env['omniauth.auth'] }
+      # Response signed with the private key of response.public.pem,
+      # addressed to the merchant 'MY_REC_ID'
+      let(:signed_response_nonce) { 'pXXXlocalhostX3000b41292810c0345a7b3770b1c807bed7a' }
+      let(:signed_response_params) do
+        {
+          'VK_SERVICE' =>   '3003',
+          'VK_VERSION' =>   '008',
+          'VK_SND_ID' =>    'HP',
+          'VK_REC_ID' =>    'MY_REC_ID',
+          'VK_NONCE' =>     signed_response_nonce,
+          'VK_INFO' =>      'ISIK:123456-12345;NIMI:Example User',
+          'VK_MAC' =>       'cmXyp2My7P9pTgrzqJeg7qH+NPCuyaiGNpQIrcCr6S44w0bH+Ao4WDViqytaPH2vENooVPXDSgOcBqHTg44gJ9FlrhI5StiouHVhjpCcWg+h/ERcyc8w58PjsEmdsd4BIpaGXNyhvcIKdWfNwYA1UCIrmFsPAPWfVeorNxp81E7pvY4p4zsqMF80YZ7/RdOpjrtuXJ4nYJ7d+2fXJKKmUlqArCc786DJdb/z8wVDSNA9BZxnf8EE6s//p9gzqLPAg/T9Xp/2024n2JtC6kwsWF614bn64LEZz5c8owZth6FV+2fjnzHxOiifOe+jc9SRstCLITK6Y0j+6n8auiEZ5g==',
+          'VK_LANG' =>      'LAT',
+          'VK_ENCODING' =>  'UTF-8'
+        }
+      end
 
       context 'with valid response' do
+        let(:app){ Rack::Builder.new do |b|
+          b.use Rack::Session::Cookie, {secret: '5242e6bd9daf0e9645c2d4e22b11ba8cee0bed44439906d5f1bd5dad409d8637'}
+          b.use(OmniAuth::Strategies::Swedbank, PRIVATE_KEY, PUBLIC_KEY, 'MY_REC_ID', 'HP')
+          b.run lambda{|env| [404, {}, ['Not Found']]}
+        end.to_app }
+
         before do
-          post '/auth/swedbank/callback',
-            'VK_SERVICE' =>   '3003',
-            'VK_VERSION' =>   '008',
-            'VK_SND_ID' =>    'HP',
-            'VK_REC_ID' =>    'MY_REC_ID',
-            'VK_NONCE' =>     'pXXXlocalhostX3000b41292810c0345a7b3770b1c807bed7a',
-            'VK_INFO' =>      'ISIK:123456-12345;NIMI:Example User',
-            'VK_MAC' =>       'cmXyp2My7P9pTgrzqJeg7qH+NPCuyaiGNpQIrcCr6S44w0bH+Ao4WDViqytaPH2vENooVPXDSgOcBqHTg44gJ9FlrhI5StiouHVhjpCcWg+h/ERcyc8w58PjsEmdsd4BIpaGXNyhvcIKdWfNwYA1UCIrmFsPAPWfVeorNxp81E7pvY4p4zsqMF80YZ7/RdOpjrtuXJ4nYJ7d+2fXJKKmUlqArCc786DJdb/z8wVDSNA9BZxnf8EE6s//p9gzqLPAg/T9Xp/2024n2JtC6kwsWF614bn64LEZz5c8owZth6FV+2fjnzHxOiifOe+jc9SRstCLITK6Y0j+6n8auiEZ5g==',
-            'VK_LANG' =>      'LAT',
-            'VK_ENCODING' =>  'UTF-8'
+          post '/auth/swedbank/callback', signed_response_params, login_session(signed_response_nonce)
         end
 
         it 'sets the correct uid value in the auth hash' do
@@ -185,67 +225,128 @@ describe OmniAuth::Strategies::Swedbank do
 
       context 'with invalid response' do
         it 'detects invalid signature' do
-          post '/auth/swedbank/callback',
-            'VK_SERVICE' =>   '3003',
-            'VK_VERSION' =>   '008',
-            'VK_SND_ID' =>    'HP',
-            'VK_REC_ID' =>    'MY_REC_ID',
-            'VK_NONCE' =>     'pXXXlocalhostX3000b41292810c0345a7b3770b1c807bed7a',
-            'VK_INFO' =>      'ISIK:123456-12345;NIMI:Example User',
-            'VK_MAC' =>       'invalid signature',
-            'VK_LANG' =>      'LAT',
-            'VK_ENCODING' =>  'UTF-8'
+          post '/auth/swedbank/callback', signed_response_params.merge('VK_MAC' => 'invalid signature')
 
           expect(last_response.status).to eq(302)
           expect(last_response.headers['Location']).to eq('/auth/failure?message=invalid_response_signature_err&strategy=swedbank')
         end
 
         it 'detects unsupported VK_SERVICE values' do
-          post '/auth/swedbank/callback',
-            'VK_SERVICE' =>   '3004',
-            'VK_VERSION' =>   '008',
-            'VK_SND_ID' =>    'HP',
-            'VK_REC_ID' =>    'MY_REC_ID',
-            'VK_NONCE' =>     'pXXXlocalhostX3000b41292810c0345a7b3770b1c807bed7a',
-            'VK_INFO' =>      'ISIK:123456-12345;NIMI:Example User',
-            'VK_MAC' =>       'cmXyp2My7P9pTgrzqJeg7qH+NPCuyaiGNpQIrcCr6S44w0bH+Ao4WDViqytaPH2vENooVPXDSgOcBqHTg44gJ9FlrhI5StiouHVhjpCcWg+h/ERcyc8w58PjsEmdsd4BIpaGXNyhvcIKdWfNwYA1UCIrmFsPAPWfVeorNxp81E7pvY4p4zsqMF80YZ7/RdOpjrtuXJ4nYJ7d+2fXJKKmUlqArCc786DJdb/z8wVDSNA9BZxnf8EE6s//p9gzqLPAg/T9Xp/2024n2JtC6kwsWF614bn64LEZz5c8owZth6FV+2fjnzHxOiifOe+jc9SRstCLITK6Y0j+6n8auiEZ5g==',
-            'VK_LANG' =>      'LAT',
-            'VK_ENCODING' =>  'UTF-8'
+          post '/auth/swedbank/callback', signed_response_params.merge('VK_SERVICE' => '3004')
 
           expect(last_response.status).to eq(302)
           expect(last_response.headers['Location']).to eq('/auth/failure?message=unsupported_response_service_err&strategy=swedbank')
         end
 
         it 'detects unsupported VK_VERSION values' do
-          post '/auth/swedbank/callback',
-            'VK_SERVICE' =>   '3003',
-            'VK_VERSION' =>   '009',
-            'VK_SND_ID' =>    'HP',
-            'VK_REC_ID' =>    'MY_REC_ID',
-            'VK_NONCE' =>     'pXXXlocalhostX3000b41292810c0345a7b3770b1c807bed7a',
-            'VK_INFO' =>      'ISIK:123456-12345;NIMI:Example User',
-            'VK_MAC' =>       'cmXyp2My7P9pTgrzqJeg7qH+NPCuyaiGNpQIrcCr6S44w0bH+Ao4WDViqytaPH2vENooVPXDSgOcBqHTg44gJ9FlrhI5StiouHVhjpCcWg+h/ERcyc8w58PjsEmdsd4BIpaGXNyhvcIKdWfNwYA1UCIrmFsPAPWfVeorNxp81E7pvY4p4zsqMF80YZ7/RdOpjrtuXJ4nYJ7d+2fXJKKmUlqArCc786DJdb/z8wVDSNA9BZxnf8EE6s//p9gzqLPAg/T9Xp/2024n2JtC6kwsWF614bn64LEZz5c8owZth6FV+2fjnzHxOiifOe+jc9SRstCLITK6Y0j+6n8auiEZ5g==',
-            'VK_LANG' =>      'LAT',
-            'VK_ENCODING' =>  'UTF-8'
+          post '/auth/swedbank/callback', signed_response_params.merge('VK_VERSION' => '009')
 
           expect(last_response.status).to eq(302)
           expect(last_response.headers['Location']).to eq('/auth/failure?message=unsupported_response_version_err&strategy=swedbank')
         end
 
         it 'detects unsupported VK_ENCODING values' do
-          post '/auth/swedbank/callback',
-            'VK_SERVICE' =>   '3003',
-            'VK_VERSION' =>   '008',
-            'VK_SND_ID' =>    'HP',
-            'VK_REC_ID' =>    'MY_REC_ID',
-            'VK_NONCE' =>     'pXXXlocalhostX3000b41292810c0345a7b3770b1c807bed7a',
-            'VK_INFO' =>      'ISIK:123456-12345;NIMI:Example User',
-            'VK_MAC' =>       'cmXyp2My7P9pTgrzqJeg7qH+NPCuyaiGNpQIrcCr6S44w0bH+Ao4WDViqytaPH2vENooVPXDSgOcBqHTg44gJ9FlrhI5StiouHVhjpCcWg+h/ERcyc8w58PjsEmdsd4BIpaGXNyhvcIKdWfNwYA1UCIrmFsPAPWfVeorNxp81E7pvY4p4zsqMF80YZ7/RdOpjrtuXJ4nYJ7d+2fXJKKmUlqArCc786DJdb/z8wVDSNA9BZxnf8EE6s//p9gzqLPAg/T9Xp/2024n2JtC6kwsWF614bn64LEZz5c8owZth6FV+2fjnzHxOiifOe+jc9SRstCLITK6Y0j+6n8auiEZ5g==',
-            'VK_LANG' =>      'LAT',
-            'VK_ENCODING' =>  'ASCII'
+          post '/auth/swedbank/callback', signed_response_params.merge('VK_ENCODING' => 'ASCII')
 
           expect(last_response.status).to eq(302)
           expect(last_response.headers['Location']).to eq('/auth/failure?message=unsupported_response_encoding_err&strategy=swedbank')
+        end
+
+        it 'detects a response addressed to another merchant' do
+          # the app is configured with the merchant id 'MY_SND_ID'
+          post '/auth/swedbank/callback', signed_response_params, login_session(signed_response_nonce)
+
+          expect(last_request.env['omniauth.auth']).to be_nil
+          expect(last_response.status).to eq(302)
+          expect(last_response.headers['Location']).to eq(failure_location('invalid_response_rec_id_err'))
+        end
+      end
+
+      context 'response binding to the login session' do
+        let(:app){ Rack::Builder.new do |b|
+          b.use Rack::Session::Cookie, {secret: '5242e6bd9daf0e9645c2d4e22b11ba8cee0bed44439906d5f1bd5dad409d8637'}
+          b.use(OmniAuth::Strategies::Swedbank, PRIVATE_KEY, PUBLIC_KEY_V009, 'MY_SND_ID', 'MY_REC_ID')
+          b.run lambda{|env| [404, {}, ['Not Found']]}
+        end.to_app }
+
+        let(:nonce) { '20261221120000123456' }
+
+        def v008_response_params(overrides = {})
+          params = {
+            'VK_SERVICE' =>   '3003',
+            'VK_VERSION' =>   '008',
+            'VK_SND_ID' =>    'HP',
+            'VK_REC_ID' =>    'MY_SND_ID',
+            'VK_NONCE' =>     nonce,
+            'VK_INFO' =>      'ISIK:123456-12345;NIMI:Example User',
+            'VK_LANG' =>      'LAT',
+            'VK_ENCODING' =>  'UTF-8'
+          }.merge(overrides)
+
+          params.merge('VK_MAC' => response_mac(OpenSSL::Digest::SHA1.new, params.values_at(
+            'VK_SERVICE', 'VK_VERSION', 'VK_SND_ID', 'VK_REC_ID', 'VK_NONCE', 'VK_INFO')))
+        end
+
+        it 'accepts the response to the login started in this session' do
+          post '/auth/swedbank/callback', v008_response_params, login_session(nonce)
+
+          expect(auth_hash.uid).to eq('123456-12345')
+          expect(auth_hash.info.full_name).to eq('Example User')
+        end
+
+        it 'accepts the response only once' do
+          response_params = v008_response_params('VK_NONCE' => start_login)
+
+          post '/auth/swedbank/callback', response_params
+          expect(last_request.env['omniauth.auth'].uid).to eq('123456-12345')
+
+          post '/auth/swedbank/callback', response_params
+          expect(last_request.env['omniauth.auth']).to be_nil
+          expect(last_response.status).to eq(302)
+          expect(last_response.headers['Location']).to eq(failure_location('invalid_response_nonce_err'))
+        end
+
+        it 'rejects the response in a session that has not started a login' do
+          response_params = v008_response_params('VK_NONCE' => start_login)
+          clear_cookies
+
+          post '/auth/swedbank/callback', response_params
+          expect(auth_hash).to be_nil
+          expect(last_response.status).to eq(302)
+          expect(last_response.headers['Location']).to eq(failure_location('invalid_response_nonce_err'))
+        end
+
+        it 'rejects the response to another login' do
+          start_login
+
+          post '/auth/swedbank/callback', v008_response_params('VK_NONCE' => '20240101120000654321')
+          expect(auth_hash).to be_nil
+          expect(last_response.status).to eq(302)
+          expect(last_response.headers['Location']).to eq(failure_location('invalid_response_nonce_err'))
+        end
+
+        it 'rejects the response with an empty VK_NONCE' do
+          post '/auth/swedbank/callback', v008_response_params('VK_NONCE' => '')
+          expect(auth_hash).to be_nil
+          expect(last_response.status).to eq(302)
+          expect(last_response.headers['Location']).to eq(failure_location('invalid_response_nonce_err'))
+        end
+
+        it 'rejects the response addressed to another merchant' do
+          post '/auth/swedbank/callback', v008_response_params('VK_REC_ID' => 'OTHERSHOP'), login_session(nonce)
+          expect(auth_hash).to be_nil
+          expect(last_response.status).to eq(302)
+          expect(last_response.headers['Location']).to eq(failure_location('invalid_response_rec_id_err'))
+        end
+
+        it 'keeps the login open after a response with an invalid signature' do
+          response_params = v008_response_params('VK_NONCE' => start_login)
+
+          post '/auth/swedbank/callback', response_params.merge('VK_MAC' => 'invalid signature')
+          expect(last_response.headers['Location']).to eq(failure_location('invalid_response_signature_err'))
+
+          post '/auth/swedbank/callback', response_params
+          expect(last_request.env['omniauth.auth'].uid).to eq('123456-12345')
         end
       end
     end
@@ -304,6 +405,10 @@ describe OmniAuth::Strategies::Swedbank do
         expect(last_response_nonce.bytesize).to eq(20)
       end
 
+      it 'stores the nonce in the session' do
+        expect(last_request.env['rack.session']['omniauth.swedbank.nonce']).to eq(last_response_nonce)
+      end
+
       it 'has a correct VK_MAC signature using SHA-512' do
         sig_str =
           '0044012' + # VK_SERVICE
@@ -327,49 +432,44 @@ describe OmniAuth::Strategies::Swedbank do
     end
 
     context 'callback phase' do
-      let(:auth_hash){ last_request.env['omniauth.auth'] }
+      let(:now) { Time.new(2026, 4, 29, 12, 0, 30, '+03:00') }
+      let(:nonce) { 'pXXXlocalhostX3000b41292810c0345a7b3770b1c807bed7a' }
+
+      before do
+        allow(Time).to receive(:now).and_return(now)
+      end
+
+      def response_datetime(time)
+        time.strftime('%Y-%m-%dT%H:%M:%S%z')
+      end
 
       # Generate a valid v009 MAC for test data
-      let(:v009_response_params) do
-        nonce = 'pXXXlocalhostX3000b41292810c0345a7b3770b1c807bed7a'
-        datetime = '2026-04-29T12:00:00+0300'
-        user_name = 'Example User'
-        user_id = '123456-12345'
-        country = 'LV'
-        other = ''
-        token_val = '7'
-        rid = ''
-
-        sig_str = [
-          '3013', '009', datetime, 'SWEDBANK_LV', 'MY_REC_ID',
-          nonce, user_name, user_id, country, other, token_val, rid
-        ].map{|v| '%03d' % v.to_s.length + v.to_s.dup.force_encoding('ascii')}.join
-
-        private_key = OpenSSL::PKey::RSA.new(PRIVATE_KEY)
-        mac = Base64.encode64(private_key.sign(OpenSSL::Digest::SHA512.new, sig_str))
-
-        {
+      def v009_response_params(overrides = {})
+        params = {
           'VK_SERVICE' =>    '3013',
           'VK_VERSION' =>    '009',
-          'VK_DATETIME' =>   datetime,
+          'VK_DATETIME' =>   '2026-04-29T12:00:00+0300',
           'VK_SND_ID' =>     'SWEDBANK_LV',
-          'VK_REC_ID' =>     'MY_REC_ID',
+          'VK_REC_ID' =>     'MY_SND_ID',
           'VK_NONCE' =>      nonce,
-          'VK_USER_NAME' =>  user_name,
-          'VK_USER_ID' =>    user_id,
-          'VK_COUNTRY' =>    country,
-          'VK_OTHER' =>      other,
-          'VK_TOKEN' =>      token_val,
-          'VK_RID' =>        rid,
-          'VK_MAC' =>        mac,
+          'VK_USER_NAME' =>  'Example User',
+          'VK_USER_ID' =>    '123456-12345',
+          'VK_COUNTRY' =>    'LV',
+          'VK_OTHER' =>      '',
+          'VK_TOKEN' =>      '7',
+          'VK_RID' =>        '',
           'VK_LANG' =>       'LAT',
           'VK_ENCODING' =>   'UTF-8'
-        }
+        }.merge(overrides)
+
+        params.merge('VK_MAC' => response_mac(OpenSSL::Digest::SHA512.new, params.values_at(
+          'VK_SERVICE', 'VK_VERSION', 'VK_DATETIME', 'VK_SND_ID', 'VK_REC_ID', 'VK_NONCE',
+          'VK_USER_NAME', 'VK_USER_ID', 'VK_COUNTRY', 'VK_OTHER', 'VK_TOKEN', 'VK_RID')))
       end
 
       context 'with valid response' do
         before do
-          post '/auth/swedbank/callback', v009_response_params
+          post '/auth/swedbank/callback', v009_response_params, login_session(nonce)
         end
 
         it 'sets the correct uid value in the auth hash' do
@@ -433,6 +533,134 @@ describe OmniAuth::Strategies::Swedbank do
 
           expect(last_response.status).to eq(302)
           expect(last_response.headers['Location']).to eq('/auth/failure?message=unsupported_response_encoding_err&strategy=swedbank')
+        end
+      end
+
+      context 'response binding to the login session' do
+        def expect_failure(message)
+          expect(last_request.env['omniauth.auth']).to be_nil
+          expect(last_response.status).to eq(302)
+          expect(last_response.headers['Location']).to eq(failure_location(message))
+        end
+
+        it 'accepts the response only once' do
+          response_params = v009_response_params('VK_NONCE' => start_login)
+
+          post '/auth/swedbank/callback', response_params
+          expect(last_request.env['omniauth.auth'].uid).to eq('123456-12345')
+
+          post '/auth/swedbank/callback', response_params
+          expect_failure('invalid_response_nonce_err')
+        end
+
+        it 'rejects the response in a session that has not started a login' do
+          response_params = v009_response_params('VK_NONCE' => start_login)
+          clear_cookies
+
+          post '/auth/swedbank/callback', response_params
+          expect_failure('invalid_response_nonce_err')
+        end
+
+        it 'rejects the response to another login' do
+          start_login
+
+          post '/auth/swedbank/callback', v009_response_params('VK_NONCE' => '20240101120000654321')
+          expect_failure('invalid_response_nonce_err')
+        end
+
+        it 'rejects the response with an empty VK_NONCE' do
+          post '/auth/swedbank/callback', v009_response_params('VK_NONCE' => '')
+          expect_failure('invalid_response_nonce_err')
+        end
+
+        it 'rejects the response addressed to another merchant' do
+          post '/auth/swedbank/callback', v009_response_params('VK_REC_ID' => 'OTHERSHOP'), login_session(nonce)
+          expect_failure('invalid_response_rec_id_err')
+        end
+
+        it 'rejects the response addressed to the bank id' do
+          post '/auth/swedbank/callback', v009_response_params('VK_REC_ID' => 'MY_REC_ID'), login_session(nonce)
+          expect_failure('invalid_response_rec_id_err')
+        end
+
+        it 'keeps the login open after a response with an invalid signature' do
+          response_params = v009_response_params('VK_NONCE' => start_login)
+
+          post '/auth/swedbank/callback', response_params.merge('VK_MAC' => 'invalid signature')
+          expect_failure('invalid_response_signature_err')
+
+          post '/auth/swedbank/callback', response_params
+          expect(last_request.env['omniauth.auth'].uid).to eq('123456-12345')
+        end
+
+        context 'VK_DATETIME' do
+          it 'accepts the response that is max_response_age seconds old' do
+            post '/auth/swedbank/callback',
+              v009_response_params('VK_DATETIME' => response_datetime(now - 300)), login_session(nonce)
+            expect(auth_hash.uid).to eq('123456-12345')
+          end
+
+          it 'rejects the response that is older than max_response_age seconds' do
+            post '/auth/swedbank/callback',
+              v009_response_params('VK_DATETIME' => response_datetime(now - 301)), login_session(nonce)
+            expect_failure('invalid_response_datetime_err')
+          end
+
+          it 'accepts the response that is max_response_age seconds in the future' do
+            post '/auth/swedbank/callback',
+              v009_response_params('VK_DATETIME' => response_datetime(now + 300)), login_session(nonce)
+            expect(auth_hash.uid).to eq('123456-12345')
+          end
+
+          it 'rejects the response that is more than max_response_age seconds in the future' do
+            post '/auth/swedbank/callback',
+              v009_response_params('VK_DATETIME' => response_datetime(now + 301)), login_session(nonce)
+            expect_failure('invalid_response_datetime_err')
+          end
+
+          it 'rejects the old response even when its nonce matches the session' do
+            post '/auth/swedbank/callback',
+              v009_response_params('VK_DATETIME' => '2024-01-15T12:00:00+0200'), login_session(nonce)
+            expect_failure('invalid_response_datetime_err')
+          end
+
+          ['2026-04-29T09:00:00+0000', '2026-04-29T11:00:00+02:00', '2026-04-29T09:00:00Z'].each do |value|
+            it "accepts #{value} as the same time in another UTC offset" do
+              post '/auth/swedbank/callback',
+                v009_response_params('VK_DATETIME' => value), login_session(nonce)
+              expect(auth_hash.uid).to eq('123456-12345')
+            end
+          end
+
+          ['', 'now', '2026-04-29T12:00:00', '2026-04-29 12:00:00+0300', '29.04.2026 12:00:00',
+           '2026-13-29T12:00:00+0300', '2026-04-29T25:00:00+0300', "2026-04-29T12:00:00+0300\n"].each do |value|
+            it "rejects the unparseable value #{value.inspect}" do
+              post '/auth/swedbank/callback',
+                v009_response_params('VK_DATETIME' => value), login_session(nonce)
+              expect_failure('invalid_response_datetime_err')
+            end
+          end
+
+          context 'with custom max_response_age' do
+            let(:app){ Rack::Builder.new do |b|
+              b.use Rack::Session::Cookie, {secret: '5242e6bd9daf0e9645c2d4e22b11ba8cee0bed44439906d5f1bd5dad409d8637'}
+              b.use(OmniAuth::Strategies::Swedbank, PRIVATE_KEY, PUBLIC_KEY_V009, 'MY_SND_ID', 'MY_REC_ID',
+                version: '009', max_response_age: 60)
+              b.run lambda{|env| [404, {}, ['Not Found']]}
+            end.to_app }
+
+            it 'accepts the response that is 60 seconds old' do
+              post '/auth/swedbank/callback',
+                v009_response_params('VK_DATETIME' => response_datetime(now - 60)), login_session(nonce)
+              expect(auth_hash.uid).to eq('123456-12345')
+            end
+
+            it 'rejects the response that is 61 seconds old' do
+              post '/auth/swedbank/callback',
+                v009_response_params('VK_DATETIME' => response_datetime(now - 61)), login_session(nonce)
+              expect_failure('invalid_response_datetime_err')
+            end
+          end
         end
       end
     end
