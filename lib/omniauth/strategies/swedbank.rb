@@ -1,4 +1,5 @@
 require 'omniauth'
+require 'rack/utils'
 require 'base64'
 
 module OmniAuth
@@ -10,6 +11,11 @@ module OmniAuth
       V008_RESPONSE_SERVICE = '3003'
       V009_AUTH_SERVICE = '4012'
       V009_RESPONSE_SERVICE = '3013'
+
+      NONCE_SESSION_KEY = 'omniauth.swedbank.nonce'
+
+      # VK_DATETIME, e.g. 2026-04-29T12:00:00+0300 (the UTC offset is required)
+      DATETIME_FORMAT = /\A(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})\z/
 
       def self.render_nonce?
          defined?(ActionDispatch::ContentSecurityPolicy::Request) != nil
@@ -29,6 +35,9 @@ module OmniAuth
       option :name, 'swedbank'
       option :site, 'https://www.swedbank.lv/banklink'
       option :version, '008'
+      # Maximum allowed difference (in seconds) between VK_DATETIME of the
+      # response and the current time (v009 only)
+      option :max_response_age, 300
 
       SUPPORTED_VERSIONS = %w[008 009].freeze
 
@@ -180,6 +189,23 @@ module OmniAuth
           return fail!(:invalid_response_signature_err)
         end
 
+        # The response must belong to the login that was started in this
+        # session. The stored nonce is single-use.
+        stored_nonce = session.delete(NONCE_SESSION_KEY)
+
+        if !valid_response_recipient?(request.params['VK_REC_ID'])
+          return fail!(:invalid_response_rec_id_err)
+        end
+
+        if !valid_response_nonce?(stored_nonce, request.params['VK_NONCE'])
+          return fail!(:invalid_response_nonce_err)
+        end
+
+        # v008 responses do not contain VK_DATETIME
+        if version_009? && !valid_response_datetime?(request.params['VK_DATETIME'])
+          return fail!(:invalid_response_datetime_err)
+        end
+
         super
       end
 
@@ -202,6 +228,8 @@ module OmniAuth
         end
 
         set_locale_from_query_param
+
+        session[NONCE_SESSION_KEY] = stamp
 
         form = OmniAuth::Form.new(:title => I18n.t('omniauth.swedbank.please_wait'), :url => options.site)
 
@@ -238,6 +266,36 @@ module OmniAuth
       end
 
       private
+
+      def valid_response_recipient?(rec_id)
+        expected = options.snd_id.to_s
+        !expected.empty? && rec_id.to_s == expected
+      end
+
+      def valid_response_nonce?(stored_nonce, nonce)
+        stored_nonce = stored_nonce.to_s
+        nonce = nonce.to_s
+        return false if stored_nonce.empty? || nonce.empty?
+
+        Rack::Utils.secure_compare(stored_nonce, nonce)
+      end
+
+      def valid_response_datetime?(value)
+        time = parse_response_datetime(value)
+        return false if time.nil?
+
+        (Time.now - time).abs <= options.max_response_age.to_f
+      end
+
+      def parse_response_datetime(value)
+        match = DATETIME_FORMAT.match(value.to_s)
+        return nil if match.nil?
+
+        offset = match[7] == 'Z' ? '+00:00' : match[7].sub(/\A([+-]\d{2}):?(\d{2})\z/, '\1:\2')
+        Time.new(*match[1..6].map(&:to_i), offset)
+      rescue ArgumentError
+        nil
+      end
 
       def set_locale_from_query_param
         locale = request.params['locale']
